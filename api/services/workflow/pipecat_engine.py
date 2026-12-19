@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from pipecat.utils.tracing.tracing_context import TracingContext
 
     from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
+    from api.services.integrations.rendexia.schemas import RendexiaCompiledConfig
 
     LLMService = Union[OpenAILLMService, AnthropicLLMService, GoogleLLMService]
 
@@ -161,6 +162,9 @@ class PipecatEngine:
         call_dispositions: Sequence[CallDispositionOption] | None = None,
         defer_final_extraction: bool = False,
         prompt_variables: PromptVariablesConfiguration | None = None,
+        rendexia_config: "RendexiaCompiledConfig | None" = None,
+        rendexia_operational_context: dict[str, str | int] | None = None,
+        rendexia_allowed_tool_uuids: frozenset[str] | None = None,
     ):
         self._on_agent_configured = on_agent_configured
         self._call_worker = task
@@ -207,6 +211,15 @@ class PipecatEngine:
         self._transfer_coordinator = None
         self.context = context
         self._call_context_vars = call_context_vars
+        # Rendexia public-channel hardening: tenant config and the server-side
+        # tool allow-list are engine-scoped, never derived from caller input.
+        self._rendexia_config = rendexia_config
+        self._rendexia_operational_context = rendexia_operational_context
+        self._rendexia_allowed_tool_uuids = None
+        if rendexia_config is not None:
+            self._rendexia_allowed_tool_uuids = (
+                rendexia_allowed_tool_uuids or frozenset()
+            )
         self._workflow_run_id = workflow_run_id
         self._node_transition_callback = node_transition_callback
         self._run_transition_variable_extraction_in_background = (
@@ -457,6 +470,9 @@ class PipecatEngine:
         """Delegate prompt formatting to the shared workflow.utils implementation."""
         if not prompt:
             return ""
+        if self._rendexia_config is not None:
+            # Public-channel values must never be rendered into a system prompt.
+            return prompt
         return render_template(prompt, self._call_context_vars)
 
     def _update_call_context_variables(self) -> None:
@@ -1007,6 +1023,14 @@ class PipecatEngine:
         await self.flush_variable_extraction()
         self._final_extraction_done = True
 
+    def _allowed_node_tool_uuids(self, node: Node) -> list[str]:
+        """Node tool UUIDs narrowed to the server policy on Rendexia turns."""
+        tool_uuids = list(getattr(node, "tool_uuids", None) or [])
+        if self._rendexia_config is None:
+            return tool_uuids
+        allowed = self._rendexia_allowed_tool_uuids or frozenset()
+        return [tool for tool in tool_uuids if tool in allowed]
+
     async def _prepare_node(
         self, agent: AgentRuntime, node: Node, *, apply_settings=True
     ) -> None:
@@ -1026,12 +1050,15 @@ class PipecatEngine:
                     edge.data.transition_speech_recording_id,
                     agent=agent,
                 )
-        if node.tool_uuids and manager:
+        tool_uuids = self._allowed_node_tool_uuids(node)
+        if tool_uuids and manager:
             await manager.register_handlers(
-                node.tool_uuids,
+                tool_uuids,
                 mcp_tool_filters=getattr(node, "mcp_tool_filters", None),
             )
-        if node.document_uuids:
+        # Knowledge-base retrieval has no tool UUID to authorize, so it is not
+        # available on hardened Rendexia turns.
+        if node.document_uuids and self._rendexia_config is None:
             await self._register_knowledge_base_function(
                 node.document_uuids, agent=agent
             )
@@ -1055,6 +1082,10 @@ class PipecatEngine:
                 self._call_context_vars, self._gathered_context
             )
             format_prompt = partial(render_template, context=context)
+            if self._rendexia_config is not None:
+                # Public-channel values must never be rendered into a system
+                # prompt on hardened Rendexia turns, even when Jinja is enabled.
+                format_prompt = self._format_prompt
         prompt = compose_system_prompt_for_node(
             node=node,
             workflow=agent.workflow,
@@ -1063,10 +1094,22 @@ class PipecatEngine:
             prompt_variables=agent.prompt_variables,
         )
         functions = await compose_functions_for_node(
-            node=node, custom_tool_manager=manager
+            node=node,
+            custom_tool_manager=manager,
+            tool_uuids=tool_uuids if self._rendexia_config is not None else None,
+            document_uuids=[] if self._rendexia_config is not None else None,
         )
         agent.tools = ToolsSchema(standard_tools=functions)
-        agent.system_prompt = prompt.text
+        system_prompt = prompt.text
+        if self._rendexia_config is not None:
+            from api.services.workflow.rendexia_config import compose_rendexia_prompt
+
+            system_prompt = compose_rendexia_prompt(
+                system_prompt,
+                self._rendexia_config,
+                self._rendexia_operational_context,
+            )
+        agent.system_prompt = system_prompt
         configure_cache = getattr(agent.llm, "configure_prompt_cache", None)
         try:
             if configure_cache and not cache_enabled:
@@ -1087,7 +1130,7 @@ class PipecatEngine:
                     )
                     agent.llm.prewarm_prompt_cache(
                         node_id=node.id,
-                        system_instruction=prompt.text,
+                        system_instruction=system_prompt,
                         tools=agent.tools,
                     )
                     task = asyncio.create_task(
@@ -1103,7 +1146,7 @@ class PipecatEngine:
             agent.recording_router.set_enabled(prompt.recording_enabled)
         if apply_settings:
             await agent.llm._update_settings(
-                LLMSettings(system_instruction=prompt.text)
+                LLMSettings(system_instruction=system_prompt)
             )
 
     async def _prewarm_reachable_prompts(self, agent, node, manager) -> None:
@@ -1122,11 +1165,31 @@ class PipecatEngine:
                     prompt_variables=agent.prompt_variables,
                 )
                 functions = await compose_functions_for_node(
-                    node=target, custom_tool_manager=manager
+                    node=target,
+                    custom_tool_manager=manager,
+                    tool_uuids=(
+                        self._allowed_node_tool_uuids(target)
+                        if self._rendexia_config is not None
+                        else None
+                    ),
+                    document_uuids=(
+                        [] if self._rendexia_config is not None else None
+                    ),
                 )
+                system_instruction = prompt.text
+                if self._rendexia_config is not None:
+                    from api.services.workflow.rendexia_config import (
+                        compose_rendexia_prompt,
+                    )
+
+                    system_instruction = compose_rendexia_prompt(
+                        system_instruction,
+                        self._rendexia_config,
+                        self._rendexia_operational_context,
+                    )
                 agent.llm.prewarm_prompt_cache(
                     node_id=target.id,
-                    system_instruction=prompt.text,
+                    system_instruction=system_instruction,
                     tools=ToolsSchema(standard_tools=functions),
                 )
             except Exception as error:
@@ -2574,8 +2637,7 @@ class PipecatEngine:
         try:
             tool_uuids: set[str] = set()
             for node in agent.workflow.nodes.values():
-                for tu in getattr(node, "tool_uuids", None) or []:
-                    tool_uuids.add(tu)
+                tool_uuids.update(self._allowed_node_tool_uuids(node))
             if not tool_uuids:
                 return
 

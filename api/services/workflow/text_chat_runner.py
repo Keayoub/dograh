@@ -564,6 +564,34 @@ async def execute_text_chat_pending_turn(
     )
     if workflow is None:
         raise ValueError("Workflow not found for text chat execution")
+
+    rendexia_config = None
+    rendexia_operational_context = None
+    rendexia_allowed_tool_uuids = None
+    if (workflow_run.annotations or {}).get("rendexia"):
+        from api.services.integrations.rendexia.schemas import (
+            RendexiaCompiledConfig,
+        )
+        from api.services.workflow.rendexia_config import allowed_rendexia_tool_uuids
+
+        tenant_id = workflow_run.annotations["rendexia"].get("tenant_id")
+        organization = await db_client.get_organization_by_id(workflow.organization_id)
+        if organization is None or organization.provider_id != tenant_id:
+            raise ValueError("Rendexia run tenant binding is invalid")
+        compiled = await db_client.get_rendexia_config(
+            workflow_id=workflow.id,
+            organization_id=workflow.organization_id,
+        )
+        if compiled is None:
+            raise ValueError("Rendexia compiled config is missing")
+        rendexia_config = RendexiaCompiledConfig.model_validate(compiled.config)
+        rendexia_allowed_tool_uuids = allowed_rendexia_tool_uuids(tenant_id)
+        rendexia_operational_context = {
+            "organization_id": workflow.organization_id,
+            "workflow_uuid": workflow.workflow_uuid,
+            "config_version": compiled.version,
+        }
+
     # Stamp the async context so OTEL spans are tagged with this org and routed
     # to its Langfuse project (the voice paths do this in run_pipeline /
     # webrtc_signaling; the text path previously skipped it, so its spans never
@@ -676,6 +704,19 @@ async def execute_text_chat_pending_turn(
     initial_context["runtime_configuration"] = get_llm_runtime_configuration(
         user_config
     )
+    if rendexia_config is not None:
+        # Public-channel values must never reach template rendering. Keep only
+        # the opaque routing ids and the server-owned keys the engine needs.
+        runtime_configuration = initial_context["runtime_configuration"]
+        initial_context = {
+            key: initial_context[key]
+            for key in ("tenant_id", "conversation_id", "channel", "locale")
+            if key in initial_context
+        }
+        initial_context["workflow_run_id"] = workflow_run_id
+        if mps_correlation_id:
+            initial_context[MPS_CORRELATION_ID_CONTEXT_KEY] = mps_correlation_id
+        initial_context["runtime_configuration"] = runtime_configuration
 
     await db_client.update_workflow_run(
         workflow_run_id,
@@ -759,6 +800,9 @@ async def execute_text_chat_pending_turn(
         # as soon as the reply settles, so the end of the chat only freezes
         # its extraction for the completion worker.
         defer_final_extraction=True,
+        rendexia_config=rendexia_config,
+        rendexia_operational_context=rendexia_operational_context,
+        rendexia_allowed_tool_uuids=rendexia_allowed_tool_uuids,
     )
     engine.active_agent.workflow_id = workflow.id
     engine.active_agent.definition_id = run_definition.id

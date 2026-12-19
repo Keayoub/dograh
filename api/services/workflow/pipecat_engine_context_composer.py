@@ -130,6 +130,8 @@ async def compose_functions_for_node(
     node: "Node",
     custom_tool_manager: Optional["CustomToolManager"] = None,
     custom_tool_schemas: list | None = None,
+    tool_uuids: list[str] | None = None,
+    document_uuids: list[str] | None = None,
 ) -> list[dict]:
     """Compose the function/tool schemas for a workflow node.
 
@@ -140,6 +142,11 @@ async def compose_functions_for_node(
     Args:
         node: The workflow node to compose functions for.
         custom_tool_manager: Manager for custom and built-in tools (may be None).
+        custom_tool_schemas: Pre-resolved custom tool schemas to include.
+        tool_uuids: When given, overrides ``node.tool_uuids`` for custom-tool
+            schema lookup (used to enforce server-side tool policy).
+        document_uuids: When given, overrides ``node.document_uuids`` for the
+            knowledge-base tool (an empty list suppresses it).
 
     Returns:
         A list of function schemas to register with the LLM.
@@ -147,8 +154,11 @@ async def compose_functions_for_node(
     functions: list[dict] = []
 
     # Knowledge base retrieval tool
-    if node.document_uuids:
-        kb_tool_def = get_knowledge_base_tool(node.document_uuids)
+    selected_document_uuids = (
+        node.document_uuids if document_uuids is None else document_uuids
+    )
+    if selected_document_uuids:
+        kb_tool_def = get_knowledge_base_tool(selected_document_uuids)
         kb_schema = get_function_schema(
             kb_tool_def["function"]["name"],
             kb_tool_def["function"]["description"],
@@ -160,9 +170,10 @@ async def compose_functions_for_node(
     # Custom tools
     if custom_tool_schemas is not None:
         functions.extend(custom_tool_schemas)
-    if node.tool_uuids and custom_tool_manager:
+    selected_tool_uuids = node.tool_uuids if tool_uuids is None else tool_uuids
+    if selected_tool_uuids and custom_tool_manager:
         custom_tool_schemas = await custom_tool_manager.get_tool_schemas(
-            node.tool_uuids,
+            selected_tool_uuids,
             mcp_tool_filters=getattr(node, "mcp_tool_filters", None),
         )
         functions.extend(custom_tool_schemas)

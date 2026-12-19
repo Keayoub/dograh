@@ -188,6 +188,7 @@ class OrganizationConfigurationKey(Enum):
     MANAGED_TELEPHONY_BOOTSTRAP = "MANAGED_TELEPHONY_BOOTSTRAP"
     MPS_SIGNUP_GRANT = "MPS_SIGNUP_GRANT"  # Team grant / per-actor claim results
     DOGRAH_CONNECTED_ACCOUNT = "DOGRAH_CONNECTED_ACCOUNT"  # Self-hosted: the Dograh account this workspace connected, and its key
+    RENDEXIA_AGENT_CONFIG = "RENDEXIA_AGENT_CONFIG"
 
 
 class UserConfigurationKey(Enum):

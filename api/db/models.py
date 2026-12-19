@@ -481,6 +481,16 @@ class WorkflowTemplates(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
+class RendexiaCompiledConfigModel(Base):
+    __tablename__ = "rendexia_compiled_configs"
+
+    workflow_id = Column(Integer, ForeignKey("workflows.id", ondelete="CASCADE"), primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    checksum = Column(String(64), nullable=False)
+    config = Column(JSON, nullable=False)
+
+
 class WorkflowRunModel(Base):
     __tablename__ = "workflow_runs"
     id = Column(Integer, primary_key=True, index=True)

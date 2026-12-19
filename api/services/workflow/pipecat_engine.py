@@ -78,6 +78,9 @@ class PipecatEngine:
         embeddings_api_version: Optional[str] = None,
         has_recordings: bool = False,
         context_compaction_enabled: bool = False,
+        rendexia_config: "RendexiaCompiledConfig | None" = None,
+        rendexia_operational_context: dict[str, str | int] | None = None,
+        rendexia_allowed_tool_uuids: frozenset[str] | None = None,
     ):
         self.task = task
         self.llm = llm
@@ -90,6 +93,13 @@ class PipecatEngine:
         self.context = context
         self.workflow = workflow
         self._call_context_vars = call_context_vars
+        self._rendexia_config = rendexia_config
+        self._rendexia_operational_context = rendexia_operational_context
+        self._rendexia_allowed_tool_uuids = None
+        if rendexia_config is not None:
+            self._rendexia_allowed_tool_uuids = (
+                rendexia_allowed_tool_uuids or frozenset()
+            )
         self._workflow_run_id = workflow_run_id
         self._node_transition_callback = node_transition_callback
         self._initialized = False
@@ -205,7 +215,7 @@ class PipecatEngine:
     async def _update_llm_context(self, system_prompt: str, functions: list[dict]):
         """Update LLM settings with the composed system prompt and tool list."""
 
-        if functions:
+        if functions or self._rendexia_config is not None:
             tools_schema = ToolsSchema(standard_tools=functions)
             self.context.set_tools(tools_schema)
 
@@ -219,6 +229,9 @@ class PipecatEngine:
     def _format_prompt(self, prompt: str) -> str:
         """Delegate prompt formatting to the shared workflow.utils implementation."""
 
+        if self._rendexia_config is not None:
+            # Public-channel values must not be rendered into a system prompt.
+            return prompt
         return render_template(prompt, self._call_context_vars)
 
     async def _create_transition_func(
@@ -520,14 +533,23 @@ class PipecatEngine:
                 )
 
         # Register custom tool handlers for this node
-        if node.tool_uuids and self._custom_tool_manager:
+        tool_uuids = (
+            [
+                tool
+                for tool in (node.tool_uuids or [])
+                if tool in self._rendexia_allowed_tool_uuids
+            ]
+            if self._rendexia_config is not None
+            else node.tool_uuids
+        )
+        if tool_uuids and self._custom_tool_manager:
             await self._custom_tool_manager.register_handlers(
-                node.tool_uuids,
+                tool_uuids,
                 mcp_tool_filters=getattr(node, "mcp_tool_filters", None),
             )
 
         # Register knowledge base retrieval handler if node has documents
-        if node.document_uuids:
+        if node.document_uuids and self._rendexia_config is None:
             await self._register_knowledge_base_function(node.document_uuids)
 
         # Compose prompt and functions via the context composer module
@@ -540,7 +562,17 @@ class PipecatEngine:
         functions = await compose_functions_for_node(
             node=node,
             custom_tool_manager=self._custom_tool_manager,
+            tool_uuids=tool_uuids if self._rendexia_config is not None else None,
+            document_uuids=[] if self._rendexia_config is not None else None,
         )
+        if self._rendexia_config is not None:
+            from api.services.workflow.rendexia_config import compose_rendexia_prompt
+
+            system_prompt = compose_rendexia_prompt(
+                system_prompt,
+                self._rendexia_config,
+                self._rendexia_operational_context,
+            )
         await self._update_llm_context(system_prompt, functions)
 
     async def set_node(self, node_id: str, emit_transition_event: bool = True):
@@ -911,7 +943,11 @@ class PipecatEngine:
             tool_uuids: set[str] = set()
             for node in self.workflow.nodes.values():
                 for tu in getattr(node, "tool_uuids", None) or []:
-                    tool_uuids.add(tu)
+                    if (
+                        self._rendexia_config is None
+                        or tu in self._rendexia_allowed_tool_uuids
+                    ):
+                        tool_uuids.add(tu)
             if not tool_uuids:
                 return
 

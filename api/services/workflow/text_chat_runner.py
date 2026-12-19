@@ -39,7 +39,6 @@ from api.services.pipecat.pipeline_metrics_aggregator import (
     PipelineMetricsAggregator,
 )
 from api.services.pipecat.recording_audio_cache import create_recording_audio_fetcher
-from api.services.pipecat.service_factory import create_llm_service
 from api.services.pipecat.tracing_config import (
     build_remote_parent_context,
     get_trace_url,
@@ -48,6 +47,7 @@ from api.services.pipecat.worker_runner import (
     run_pipeline_worker,
     wait_for_pipeline_worker_started,
 )
+from api.schemas.rendexia_agent_config import RendexiaCompiledConfig
 from api.services.workflow.dto import ReactFlowDTO
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow.workflow_graph import WorkflowGraph
@@ -56,6 +56,12 @@ TEXT_CHAT_CHECKPOINT_VERSION = 1
 TEXT_CHAT_TURN_TIMEOUT_SECONDS = 60.0
 TEXT_CHAT_IDLE_SETTLE_SECONDS = 0.2
 TEXT_CHAT_INTERNAL_CANCEL_REASON = "text_chat_turn_complete"
+
+
+def create_llm_service(user_config, *, correlation_id: str | None = None):
+    from api.services.pipecat.service_factory import create_llm_service as create_service
+
+    return create_service(user_config, correlation_id=correlation_id)
 
 
 def text_chat_trace_id(workflow_run_id: int) -> str:
@@ -400,6 +406,28 @@ async def execute_text_chat_pending_turn(
     )
     if workflow is None:
         raise ValueError("Workflow not found for text chat execution")
+    rendexia_config = None
+    rendexia_operational_context = None
+    rendexia_allowed_tool_uuids = None
+    if (workflow_run.annotations or {}).get("rendexia"):
+        tenant_id = workflow_run.annotations["rendexia"].get("tenant_id")
+        organization = await db_client.get_organization_by_id(workflow.organization_id)
+        if organization is None or organization.provider_id != tenant_id:
+            raise ValueError("Rendexia run tenant binding is invalid")
+        compiled = await db_client.get_rendexia_config(
+            workflow_id=workflow.id, organization_id=workflow.organization_id,
+        )
+        if compiled is None:
+            raise ValueError("Rendexia compiled config is missing")
+        rendexia_config = RendexiaCompiledConfig.model_validate(compiled.config)
+        from api.services.workflow.rendexia_config import allowed_rendexia_tool_uuids
+
+        rendexia_allowed_tool_uuids = allowed_rendexia_tool_uuids(tenant_id)
+        rendexia_operational_context = {
+            "organization_id": workflow.organization_id,
+            "workflow_uuid": workflow.workflow_uuid,
+            "config_version": compiled.version,
+        }
 
     # Stamp the async context so OTEL spans are tagged with this org and routed
     # to its Langfuse project (the voice paths do this in run_pipeline /
@@ -428,6 +456,13 @@ async def execute_text_chat_pending_turn(
         **(workflow_run.initial_context or {}),
         "runtime_configuration": runtime_configuration,
     }
+    if rendexia_config is not None:
+        initial_context = {
+            key: initial_context[key]
+            for key in ("tenant_id", "conversation_id", "channel", "locale")
+            if key in initial_context
+        }
+        initial_context["runtime_configuration"] = runtime_configuration
 
     workflow_graph = WorkflowGraph(
         ReactFlowDTO.model_validate(run_definition.workflow_json)
@@ -488,6 +523,9 @@ async def execute_text_chat_pending_turn(
         embeddings_base_url=embeddings_base_url,
         has_recordings=has_recordings,
         context_compaction_enabled=context_compaction_enabled,
+        rendexia_config=rendexia_config,
+        rendexia_operational_context=rendexia_operational_context,
+        rendexia_allowed_tool_uuids=rendexia_allowed_tool_uuids,
     )
     engine._gathered_context = dict(base_checkpoint["gathered_context"])
 

@@ -85,6 +85,8 @@ class WorkflowRunTextSessionClient(BaseDBClient):
         *,
         workflow_uuid: str,
         conversation_id: str,
+        organization_id: int,
+        tenant_id: str,
     ) -> WorkflowRunTextSessionModel | None:
         """Look up an existing Rendexia text session by conversation_id annotation.
 
@@ -102,6 +104,11 @@ class WorkflowRunTextSessionClient(BaseDBClient):
                 .join(WorkflowRunTextSessionModel.workflow_run)
                 .join(WorkflowRunModel.workflow)
                 .where(WorkflowModel.workflow_uuid == workflow_uuid)
+                .where(WorkflowModel.organization_id == organization_id)
+                .where(
+                    WorkflowRunModel.annotations["rendexia"]["tenant_id"].as_string()
+                    == tenant_id
+                )
                 .where(
                     WorkflowRunModel.annotations["rendexia_conversation_id"].as_string()
                     == conversation_id

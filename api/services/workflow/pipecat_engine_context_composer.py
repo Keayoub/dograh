@@ -87,6 +87,8 @@ async def compose_functions_for_node(
     *,
     node: "Node",
     custom_tool_manager: Optional["CustomToolManager"],
+    tool_uuids: list[str] | None = None,
+    document_uuids: list[str] | None = None,
 ) -> list[dict]:
     """Compose the function/tool schemas for a workflow node.
 
@@ -104,8 +106,11 @@ async def compose_functions_for_node(
     functions: list[dict] = []
 
     # Knowledge base retrieval tool
-    if node.document_uuids:
-        kb_tool_def = get_knowledge_base_tool(node.document_uuids)
+    selected_document_uuids = (
+        node.document_uuids if document_uuids is None else document_uuids
+    )
+    if selected_document_uuids:
+        kb_tool_def = get_knowledge_base_tool(selected_document_uuids)
         kb_schema = get_function_schema(
             kb_tool_def["function"]["name"],
             kb_tool_def["function"]["description"],
@@ -115,9 +120,10 @@ async def compose_functions_for_node(
         functions.append(kb_schema)
 
     # Custom tools
-    if node.tool_uuids and custom_tool_manager:
+    selected_tool_uuids = node.tool_uuids if tool_uuids is None else tool_uuids
+    if selected_tool_uuids and custom_tool_manager:
         custom_tool_schemas = await custom_tool_manager.get_tool_schemas(
-            node.tool_uuids,
+            selected_tool_uuids,
             mcp_tool_filters=getattr(node, "mcp_tool_filters", None),
         )
         functions.extend(custom_tool_schemas)

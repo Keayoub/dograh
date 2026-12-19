@@ -85,11 +85,12 @@ async def initialize_text_chat_session(
     *,
     run_id: int,
     text_session: WorkflowRunTextSessionModel,
+    user_text: str | None = None,
 ) -> WorkflowRunTextSessionModel:
     session_data = normalize_text_chat_session_data(text_session.session_data)
     checkpoint = normalize_text_chat_checkpoint(text_session.checkpoint)
 
-    session_data["turns"] = [build_pending_text_chat_turn(user_text=None)]
+    session_data["turns"] = [build_pending_text_chat_turn(user_text=user_text)]
     session_data["status"] = "pending_assistant_turn"
     checkpoint["anchor_turn_id"] = latest_completed_text_chat_turn_id(
         session_data["turns"]

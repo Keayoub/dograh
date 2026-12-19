@@ -1,4 +1,4 @@
-"""Public text-turn endpoint for Rendexia WhatsApp/SMS/text messaging.
+"""Public text-turn endpoint for Rendexia WhatsApp/web text messaging.
 
 Exposes:
     POST /api/v1/rendexia/workflow/{workflow_uuid}/turn
@@ -16,17 +16,26 @@ subsequent turns.  Subsequent turns append a user message and execute the
 next assistant turn.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from loguru import logger
 from pipecat.utils.run_context import set_current_run_id
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from api.db import db_client
 from api.enums import WorkflowRunMode
-from api.services.quota_service import authorize_workflow_run_start
+from api.schemas.rendexia_agent_config import (
+    RendexiaConfigAck,
+    RendexiaConfigIngestRequest,
+)
+from api.services.quota_service import check_dograh_quota_by_user_id
+from api.services.workflow.rendexia_config import (
+    MAX_CONFIG_BYTES,
+    authenticate_sync,
+    ingest_compiled_config,
+)
 from api.services.workflow.text_chat_session_service import (
     TextChatPendingTurnLostError,
     TextChatSessionExecutionError,
@@ -47,14 +56,46 @@ router = APIRouter(prefix="/rendexia", tags=["rendexia"])
 
 
 class RendexiaTurnRequest(BaseModel):
-    message: str
-    conversation_id: str  # "{tenant_id}:{customer_phone}" — used as session key
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: str = Field(min_length=1, max_length=256)
     tenant_id: str
     customer_phone: Optional[str] = None
     customer_name: Optional[str] = None
     locale: str = "fr"
-    channel: str = "whatsapp"  # whatsapp | sms | web
-    initial_context: Optional[Dict[str, Any]] = None  # booking context, persona config, …
+    channel: Literal["whatsapp", "web", "telegram"] = "whatsapp"
+
+
+@router.post(
+    "/internal/workflows/{workflow_uuid}/config",
+    response_model=RendexiaConfigAck,
+)
+async def ingest_rendexia_config(
+    workflow_uuid: str, request: Request,
+) -> RendexiaConfigAck:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_CONFIG_BYTES:
+            raise HTTPException(status_code=413, detail="Compiled config request too large")
+        body.extend(chunk)
+    try:
+        payload = RendexiaConfigIngestRequest.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid compiled config request") from exc
+    authenticate_sync(
+        bytes(body),
+        request.headers.get("X-Rendexia-Timestamp"),
+        request.headers.get("X-Rendexia-Signature"),
+        str(payload.tenant_id),
+        request.url.path,
+    )
+    await ingest_compiled_config(payload, workflow_uuid)
+    return RendexiaConfigAck(
+        tenant_id=payload.tenant_id, organization_id=payload.organization_id,
+        workflow_uuid=workflow_uuid, version=payload.version,
+        checksum=payload.checksum, correlation_id=payload.correlation_id,
+    )
 
 
 class RendexiaTurnResponse(BaseModel):
@@ -132,6 +173,20 @@ async def rendexia_turn(
     workflow = await db_client.get_workflow_by_uuid_unscoped(workflow_uuid)
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found")
+    organization = await db_client.get_organization_by_id(workflow.organization_id)
+    if organization is None or organization.provider_id != request.tenant_id:
+        raise HTTPException(status_code=404, detail="Workflow not found for tenant")
+    if not request.conversation_id.startswith(f"{request.tenant_id}:"):
+        raise HTTPException(status_code=422, detail="Conversation must belong to tenant")
+    compiled = await db_client.get_rendexia_config(
+        workflow_id=workflow.id, organization_id=workflow.organization_id,
+    )
+    if compiled is None:
+        raise HTTPException(status_code=409, detail="Workflow has no compiled config")
+    if request.channel == "telegram":
+        raise HTTPException(status_code=422, detail="Telegram turns are not available")
+    if request.channel not in compiled.config["channels"]:
+        raise HTTPException(status_code=422, detail="Channel not configured")
 
     # ------------------------------------------------------------------
     # 2. Find or create a text-chat session for this conversation
@@ -139,6 +194,8 @@ async def rendexia_turn(
     existing_session = await db_client.get_text_session_by_conversation_id(
         workflow_uuid=workflow_uuid,
         conversation_id=request.conversation_id,
+        organization_id=workflow.organization_id,
+        tenant_id=request.tenant_id,
     )
 
     if existing_session is None:
@@ -155,15 +212,20 @@ async def rendexia_turn(
                 detail="Workflow has no execution owner (user_id is null)",
             )
 
+        quota_result = await check_dograh_quota_by_user_id(
+            execution_user_id, workflow_id=workflow.id,
+        )
+        if not quota_result.has_quota:
+            raise HTTPException(
+                status_code=402,
+                detail=quota_result.error_message or "Could not authorize workflow run",
+            )
+
         merged_initial_context = {
-            **(request.initial_context or {}),
             "conversation_id": request.conversation_id,
             "tenant_id": request.tenant_id,
-            "customer_phone": request.customer_phone,
-            "customer_name": request.customer_name,
             "locale": request.locale,
             "channel": request.channel,
-            "message": request.message,
         }
 
         try:
@@ -178,20 +240,6 @@ async def rendexia_turn(
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-        quota_result = await authorize_workflow_run_start(
-            workflow_id=workflow.id,
-            workflow_run_id=workflow_run.id,
-        )
-        if not quota_result.has_quota:
-            raise HTTPException(
-                status_code=402,
-                detail=quota_result.error_message or "Could not authorize workflow run",
-            )
-
-        workflow_run = await db_client.get_workflow_run_by_id(workflow_run.id)
-        if workflow_run is None:
-            raise HTTPException(status_code=500, detail="Workflow run not found after authorization")
 
         set_current_run_id(workflow_run.id)
 
@@ -220,6 +268,7 @@ async def rendexia_turn(
             text_session = await initialize_text_chat_session(
                 run_id=workflow_run.id,
                 text_session=text_session,
+                user_text=request.message,
             )
         except TextChatSessionRevisionConflictError as exc:
             raise HTTPException(
@@ -236,6 +285,12 @@ async def rendexia_turn(
         # Existing conversation — append the new user message
         # ----------------------------------------------------------------
         text_session = existing_session
+        if (
+            text_session.workflow_run.workflow.organization_id != workflow.organization_id
+            or text_session.workflow_run.annotations.get("rendexia", {}).get("tenant_id")
+            != request.tenant_id
+        ):
+            raise HTTPException(status_code=404, detail="Session not found for tenant")
         set_current_run_id(text_session.workflow_run_id)
 
         try:
@@ -328,11 +383,21 @@ class RendexiaOrgProvisionResponse(BaseModel):
 )
 async def provision_rendexia_org(
     request: RendexiaOrgProvisionRequest,
+    http_request: Request,
 ) -> RendexiaOrgProvisionResponse:
     """
     Idempotent: create or return the Dograh organization for a Rendexia tenant.
     Uses provider_id = tenant_id for deduplication.
     """
+    authenticate_sync(
+        await http_request.body(),
+        http_request.headers.get("X-Rendexia-Timestamp"),
+        http_request.headers.get("X-Rendexia-Signature"),
+        request.tenant_id,
+        http_request.url.path,
+    )
+    if request.provider_id != request.tenant_id:
+        raise HTTPException(status_code=422, detail="Provider must match tenant")
     organization, was_created = await db_client.get_or_create_organization_by_provider_id(
         org_provider_id=request.provider_id,
         user_id=0,  # system provisioning — no owning user
